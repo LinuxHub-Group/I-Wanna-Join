@@ -1,17 +1,122 @@
+name: Auto invite
+
 on:
   issues:
     types: [labeled]
 
+permissions:
+  issues: write
+
+concurrency:
+  group: auto-invite-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
 jobs:
   automate_invite:
+    if: >-
+      github.event.label.name == 'accepted' &&
+      github.event.issue.state == 'open'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Invite on label
-        uses: vj-abigo/invite-on-label@v1.4
-        with:
-          organization: LinuxHub-Group
-          label: accepted
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-          comment: 'Welcome to LinuxHub!'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           INVITE_TOKEN: ${{ secrets.INVITE_TOKEN }}
+          ORGANIZATION: LinuxHub-Group
+          WELCOME_COMMENT: |
+            🎉 欢迎加入 LinuxHub！组织邀请已发送，请查收 GitHub 通知或绑定邮箱中的邀请并及时接受。
+
+            🎉 Welcome to LinuxHub! An organization invitation has been sent. Please check your GitHub notifications or email and accept it.
+          EXISTING_MEMBER_COMMENT: |
+            👋 你已经是 LinuxHub 成员了，无需重复邀请。
+
+            👋 You are already a member of LinuxHub, no invitation is needed.
+          PENDING_INVITE_COMMENT: |
+            📨 你已经收到过 LinuxHub 的组织邀请，请查收 GitHub 通知或绑定邮箱并及时接受。
+
+            📨 You already have a pending invitation to LinuxHub. Please check your GitHub notifications or email and accept it.
+        with:
+          script: |
+            const token = process.env.INVITE_TOKEN
+            if (!token) {
+              core.setFailed('缺少 INVITE_TOKEN secret，请配置拥有组织成员邀请权限的 PAT')
+              return
+            }
+
+            const org = process.env.ORGANIZATION
+            const username = context.payload.issue.user.login
+            const inviteeId = context.payload.issue.user.id
+            const issueNumber = context.payload.issue.number
+            const { owner, repo } = context.repo
+            const orgClient = getOctokit(token)
+
+            async function commentAndClose(body) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                body,
+              })
+              await github.rest.issues.update({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                state: 'closed',
+              })
+            }
+
+            function authErrorHelp(error) {
+              if (error.status === 401) {
+                return 'INVITE_TOKEN 无效或已过期，请更新组织 secret INVITE_TOKEN 后重新触发工作流'
+              }
+              return `HTTP ${error.status}: ${error.message}`
+            }
+
+            let membershipState
+            try {
+              const { data } = await orgClient.rest.orgs.getMembershipForUser({
+                org,
+                username,
+              })
+              membershipState = data.state
+            } catch (error) {
+              if (error.status !== 404) {
+                core.setFailed(`查询组织成员状态失败：${authErrorHelp(error)}`)
+                return
+              }
+            }
+
+            if (membershipState === 'active') {
+              await commentAndClose(process.env.EXISTING_MEMBER_COMMENT)
+              return
+            }
+
+            if (membershipState === 'pending') {
+              await commentAndClose(process.env.PENDING_INVITE_COMMENT)
+              return
+            }
+
+            try {
+              await orgClient.rest.orgs.createInvitation({
+                org,
+                invitee_id: inviteeId,
+              })
+            } catch (error) {
+              if (error.status === 422 && /already/i.test(error.message)) {
+                const { data } = await orgClient.rest.orgs
+                  .getMembershipForUser({ org, username })
+                  .catch(() => ({ data: {} }))
+                const message =
+                  data.state === 'active'
+                    ? process.env.EXISTING_MEMBER_COMMENT
+                    : process.env.PENDING_INVITE_COMMENT
+                await commentAndClose(message)
+                return
+              }
+              core.setFailed(`发送组织邀请失败：${authErrorHelp(error)}`)
+              return
+            }
+
+            await commentAndClose(process.env.WELCOME_COMMENT)
+            core.info(`已向 ${username} 发送 ${org} 的组织邀请`)
